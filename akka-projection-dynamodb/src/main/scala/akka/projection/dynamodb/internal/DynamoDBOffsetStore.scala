@@ -411,7 +411,7 @@ private[projection] class DynamoDBOffsetStore(
         // no sequence number found, no update, but we can try to move forward
         val latestState = state.get()
         val delta = latestState.saveCounter - oldState.saveCounter
-        if ((latestState eq oldState) || delta == 0L || delta == 1L) {
+        if (delta == 0L || delta == 1L) {
           // 0 or 1 saves in the meantime without self-eviction:
           // if the single save was for this pid, the latest record is in latestState
           Future.successful(latestState)
@@ -479,7 +479,7 @@ private[projection] class DynamoDBOffsetStore(
         if (found.isEmpty) {
           val latestState = state.get()
           val delta = latestState.saveCounter - oldState.saveCounter
-          if ((latestState eq oldState) || delta == 0L || delta == 1L) Future.successful(latestState)
+          if (delta == 0L || delta == 1L) Future.successful(latestState)
           else if (retryViaPendingStore) load(pids)
           else rawLoad(pids, retryViaPendingStore = false)
         } else {
@@ -555,15 +555,8 @@ private[projection] class DynamoDBOffsetStore(
             // byPid/bySlice state may or may not be consistent with what has actually been written to DDB
             // (same for offsetBySlice, but no decisions are made based on offsetBySlice, so no need to invalidate)
             // therefore, we empty the byPid/bySlice state
-            @tailrec
-            def casRetry(oldState: State): Unit = {
-              val newState =
-                State(Map.empty, Map.empty, oldState.offsetBySlice, oldState.saveCounter + WontTurnAround)
-
-              if (!state.compareAndSet(oldState, newState)) casRetry(state.get())
-            }
-
-            casRetry(state.get())
+            state.updateAndGet(oldState =>
+              State(Map.empty, Map.empty, oldState.offsetBySlice, oldState.saveCounter + WontTurnAround))
             ret
         }
         .onComplete { _ =>
@@ -675,14 +668,7 @@ private[projection] class DynamoDBOffsetStore(
               evicted.copy(saveCounter = old.saveCounter + counterIncrement)
             }
 
-            @tailrec
-            def casUpdate(old: State): State = {
-              val evictedNewState = addRecordsAndEvict(old)
-              if (state.compareAndSet(old, evictedNewState)) evictedNewState
-              else casUpdate(state.get())
-            }
-
-            val evictedNewState = casUpdate(oldState)
+            val evictedNewState = state.updateAndGet(addRecordsAndEvict)
             cleanupInflight(evictedNewState)
             Done
           }(ExecutionContext.parasitic)
