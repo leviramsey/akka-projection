@@ -63,7 +63,7 @@ object DynamoDBOffsetStoreSpec {
     }
 
     def transactStoreSequenceNumbers(writeItems: Iterable[TransactWriteItem])(records: Seq[Record]): Future[Done] =
-      throw new NotImplementedError("Transactional store not tested in this spec, only in the integration test")
+      storeSequenceNumbers(records.toIndexedSeq)
 
     def readManagementState(slice: Int): Future[Option[ManagementState]] = managementStateNotImplemented
     def updateManagementState(minSlice: Int, maxSlice: Int, paused: Boolean): Future[Done] =
@@ -363,6 +363,189 @@ class DynamoDBOffsetStoreSpec
         .promise
         .success(Some(Record(env1.slice, env1.persistenceId, env1.sequenceNr, Instant.ofEpochMilli(env1.timestamp))))
       validation3.futureValue shouldBe Validation.Accepted
+    }
+
+    "not load when validating in-flight seqNr 1 if sequence number reset is disabled" in {
+      val clock = Clock.systemUTC()
+      val t0 = clock.instant()
+      val dao = new ProbeStubOffsetStoreDao(testKit)
+      val settingsNoReset = DynamoDBProjectionSettings(config.getConfig("akka.projection.dynamodb"))
+      val offsetStore = new DynamoDBOffsetStore(projectionId, uuid(), None, system, settingsNoReset, dao, clock)
+
+      val env0 =
+        EventEnvelope(TimestampOffset(t0, Map("p1" -> 1L)), "p1", 1, "e1", t0.toEpochMilli, "", dao.sliceFor("p1"))
+      val env1 = EventEnvelope(
+        TimestampOffset(t0.plusMillis(100), Map("p1" -> 1L)),
+        "p1",
+        1,
+        "e1-dup",
+        t0.plusMillis(100).toEpochMilli,
+        "",
+        dao.sliceFor("p1"))
+      dao.initializeProbes(Some("p1"), None)
+
+      val validation1 = offsetStore.validate(env0)
+      dao.probesByPid.get("p1").expectMessageType[LoadSequenceNumber].promise.success(None)
+      validation1.futureValue shouldBe Validation.Accepted
+      offsetStore.addInflight(env0)
+
+      val validation2 = offsetStore.validate(env1)
+      validation2.futureValue shouldBe Validation.Duplicate
+      dao.probesByPid.get("p1").expectNoMessage(30.millis)
+    }
+
+    "serialize multiple concurrent saves in arrival order without failing" in {
+      val clock = Clock.systemUTC()
+      val t0 = clock.instant()
+      val dao = new ProbeStubOffsetStoreDao(testKit)
+      val offsetStore = new DynamoDBOffsetStore(projectionId, uuid(), None, system, baseSettings, dao, clock)
+
+      Seq("p1", "p2", "p3").foreach(pid => dao.initializeProbes(Some(pid), Some(dao.sliceFor(pid))))
+
+      val save1 = offsetStore.saveOffset(OffsetPidSeqNr(TimestampOffset(t0, Map("p1" -> 1L)), "p1", 1L))
+      val save2 =
+        offsetStore.saveOffset(OffsetPidSeqNr(TimestampOffset(t0.plusMillis(10), Map("p2" -> 1L)), "p2", 1L))
+      val save3 =
+        offsetStore.saveOffset(OffsetPidSeqNr(TimestampOffset(t0.plusMillis(20), Map("p3" -> 1L)), "p3", 1L))
+
+      // Only save1 is active; save2 and save3 wait in arrival order
+      val load1 = dao.probesByPid.get("p1").expectMessageType[LoadSequenceNumber]
+      dao.probesByPid.get("p2").expectNoMessage(30.millis)
+      dao.probesByPid.get("p3").expectNoMessage(30.millis)
+
+      load1.promise.success(None)
+      dao.probesByPid.get("p1").expectMessageType[StoreSequenceNumber].promise.success(Done)
+      dao.probesBySlice.get(dao.sliceFor("p1")).expectMessageType[StoreTimestampOffset].promise.success(Done)
+      save1.futureValue shouldBe Done
+
+      // Now save2 runs while save3 still waits
+      val load2 = dao.probesByPid.get("p2").expectMessageType[LoadSequenceNumber]
+      dao.probesByPid.get("p3").expectNoMessage(30.millis)
+      load2.promise.success(None)
+      dao.probesByPid.get("p2").expectMessageType[StoreSequenceNumber].promise.success(Done)
+      dao.probesBySlice.get(dao.sliceFor("p2")).expectMessageType[StoreTimestampOffset].promise.success(Done)
+      save2.futureValue shouldBe Done
+
+      // Now save3 runs
+      val load3 = dao.probesByPid.get("p3").expectMessageType[LoadSequenceNumber]
+      load3.promise.success(None)
+      dao.probesByPid.get("p3").expectMessageType[StoreSequenceNumber].promise.success(Done)
+      dao.probesBySlice.get(dao.sliceFor("p3")).expectMessageType[StoreTimestampOffset].promise.success(Done)
+      save3.futureValue shouldBe Done
+
+      val finalState = offsetStore.getState()
+      finalState.byPid.keySet shouldBe Set("p1", "p2", "p3")
+      finalState.saveCounter shouldBe 3L
+    }
+
+    "CAS retry load if an intervening save evicts a pid from its own batch" in {
+      val clock = Clock.systemUTC()
+      val t0 = clock.instant()
+      val dao = new ProbeStubOffsetStoreDao(testKit)
+      val offsetStore = new DynamoDBOffsetStore(projectionId, uuid(), None, system, baseSettings, dao, clock)
+
+      val xPid = "p1"
+      val targetSlice = dao.sliceFor(xPid)
+      val yPid = Iterator.from(2).map(i => s"p$i").find(dao.sliceFor(_) == targetSlice).get
+      Seq(xPid, yPid).foreach(pid => dao.initializeProbes(Some(pid), Some(targetSlice)))
+
+      // Start load for xPid before the save
+      val loadFuture = offsetStore.load(xPid)
+      val firstLoadCmd = dao.probesByPid.get(xPid).expectMessageType[LoadSequenceNumber]
+
+      // Save xPid->5 (older than timeWindow) and yPid->1 in the same slice with xPid not inflight,
+      // so eviction in this save removes xPid from state and advances saveCounter by 2
+      val oldTs = t0.minus(baseSettings.timeWindow).minusSeconds(60)
+      val saveFuture = offsetStore.saveOffsets(
+        Vector(
+          OffsetPidSeqNr(TimestampOffset(oldTs, Map(xPid -> 5L)), xPid, 5L),
+          OffsetPidSeqNr(TimestampOffset(t0, Map(yPid -> 1L)), yPid, 1L)))
+      dao.probesByPid.get(xPid).expectMessageType[LoadSequenceNumber].promise.success(None)
+      dao.probesByPid.get(yPid).expectMessageType[LoadSequenceNumber].promise.success(None)
+      dao.probesByPid.get(xPid).expectMessageType[StoreSequenceNumber].promise.success(Done)
+      dao.probesByPid.get(yPid).expectMessageType[StoreSequenceNumber].promise.success(Done)
+      dao.probesBySlice.get(targetSlice).expectMessageType[StoreTimestampOffset].promise.success(Done)
+      saveFuture.futureValue shouldBe Done
+
+      (offsetStore.getState().byPid shouldNot contain).key(xPid)
+      offsetStore.getState().saveCounter shouldBe 2L
+
+      // The stale pre-save read returns xPid->4; because saveCounter advanced by 2, it must reload from DAO
+      firstLoadCmd.promise.success(Some(Record(targetSlice, xPid, 4L, oldTs.minusSeconds(10))))
+      val retryLoadCmd = dao.probesByPid.get(xPid).expectMessageType[LoadSequenceNumber]
+      retryLoadCmd.promise.success(Some(Record(targetSlice, xPid, 5L, oldTs)))
+
+      loadFuture.futureValue.byPid(xPid).seqNr shouldBe 5L
+    }
+
+    "CAS retry None load if multiple saves complete while read is in flight" in {
+      val clock = Clock.systemUTC()
+      val t0 = clock.instant()
+      val dao = new ProbeStubOffsetStoreDao(testKit)
+      val offsetStore = new DynamoDBOffsetStore(projectionId, uuid(), None, system, baseSettings, dao, clock)
+
+      Seq("p1", "p2").foreach(pid => dao.initializeProbes(Some(pid), Some(dao.sliceFor(pid))))
+
+      val loadFuture = offsetStore.load("p2")
+      val firstLoadCmd = dao.probesByPid.get("p2").expectMessageType[LoadSequenceNumber]
+
+      val save1 = offsetStore.saveOffset(OffsetPidSeqNr(TimestampOffset(t0, Map("p1" -> 1L)), "p1", 1L))
+      dao.probesByPid.get("p1").expectMessageType[LoadSequenceNumber].promise.success(None)
+      dao.probesByPid.get("p1").expectMessageType[StoreSequenceNumber].promise.success(Done)
+      dao.probesBySlice.get(dao.sliceFor("p1")).expectMessageType[StoreTimestampOffset].promise.success(Done)
+      save1.futureValue shouldBe Done
+
+      val save2 =
+        offsetStore.saveOffset(OffsetPidSeqNr(TimestampOffset(t0.plusMillis(10), Map("p1" -> 2L)), "p1", 2L))
+      dao.probesByPid.get("p1").expectMessageType[StoreSequenceNumber].promise.success(Done)
+      dao.probesBySlice.get(dao.sliceFor("p1")).expectMessageType[StoreTimestampOffset].promise.success(Done)
+      save2.futureValue shouldBe Done
+
+      firstLoadCmd.promise.success(None)
+      dao.probesByPid.get("p2").expectMessageType[LoadSequenceNumber].promise.success(None)
+      (loadFuture.futureValue.byPid shouldNot contain).key("p2")
+    }
+
+    "not retry DDB I/O in save or fail transactSaveOffsets when already-in-flight loads update state" in {
+      val clock = Clock.systemUTC()
+      val t0 = clock.instant()
+      val dao = new ProbeStubOffsetStoreDao(testKit)
+      val offsetStore = new DynamoDBOffsetStore(projectionId, uuid(), None, system, baseSettings, dao, clock)
+
+      Seq("p1", "p2", "p3").foreach(pid => dao.initializeProbes(Some(pid), Some(dao.sliceFor(pid))))
+
+      // Start two loads BEFORE save starts so they are already past pendingStore
+      val p2Load = offsetStore.load("p2")
+      val p3Load = offsetStore.load("p3")
+      val p2Cmd = dao.probesByPid.get("p2").expectMessageType[LoadSequenceNumber]
+      val p3Cmd = dao.probesByPid.get("p3").expectMessageType[LoadSequenceNumber]
+
+      val saveFuture =
+        offsetStore.transactSaveOffsets(Nil, Vector(OffsetPidSeqNr(TimestampOffset(t0, Map("p1" -> 1L)), "p1", 1L)))
+      val p1Load = dao.probesByPid.get("p1").expectMessageType[LoadSequenceNumber]
+
+      // Complete p2 load while rawLoad is in flight -> mutates state
+      p2Cmd.promise.success(Some(Record(dao.sliceFor("p2"), "p2", 10L, t0.minusSeconds(10))))
+      p2Load.futureValue.byPid("p2").seqNr shouldBe 10L
+
+      // Complete rawLoad with None -> must not re-query p1
+      p1Load.promise.success(None)
+      val p1Store = dao.probesByPid.get("p1").expectMessageType[StoreSequenceNumber]
+
+      // Complete p3 load while writes are in flight -> mutates state again
+      p3Cmd.promise.success(Some(Record(dao.sliceFor("p3"), "p3", 20L, t0.minusSeconds(5))))
+      p3Load.futureValue.byPid("p3").seqNr shouldBe 20L
+
+      p1Store.promise.success(Done)
+      dao.probesBySlice.get(dao.sliceFor("p1")).expectMessageType[StoreTimestampOffset].promise.success(Done)
+      saveFuture.futureValue shouldBe Done
+
+      dao.probesByPid.get("p1").expectNoMessage(30.millis)
+      val finalState = offsetStore.getState()
+      finalState.byPid("p1").seqNr shouldBe 1L
+      finalState.byPid("p2").seqNr shouldBe 10L
+      finalState.byPid("p3").seqNr shouldBe 20L
+      finalState.saveCounter shouldBe 1L
     }
   }
 }

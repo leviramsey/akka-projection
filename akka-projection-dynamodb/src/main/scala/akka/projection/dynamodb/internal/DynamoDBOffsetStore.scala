@@ -13,10 +13,7 @@ import scala.collection.immutable.TreeSet
 import scala.concurrent.ExecutionContext
 import scala.concurrent.Future
 import scala.concurrent.Promise
-import scala.util.Failure
-import scala.util.Success
 import scala.jdk.DurationConverters._
-import scala.util.control.NonFatal
 import akka.Done
 import akka.NotUsed
 import akka.actor.typed.ActorSystem
@@ -364,7 +361,10 @@ private[projection] class DynamoDBOffsetStore(
       val newState = State(offsetBySlice)
 
       if (startup) {
-        if (!state.compareAndSet(oldState, newState))
+        val stateToStore =
+          if (oldState eq State.empty) newState
+          else newState.copy(saveCounter = oldState.saveCounter + 2)
+        if (!state.compareAndSet(oldState, stateToStore))
           throw new IllegalStateException(
             s"$logPrefix Unexpected concurrent modification of state from readOffset. " +
             s"${dumpState(oldState, getInflight())}")
@@ -393,17 +393,13 @@ private[projection] class DynamoDBOffsetStore(
       Future.successful(oldState)
     else {
       val ps = pendingStore.get()
-      ps.value match {
-        case Some(Failure(ex)) => Future.failed(ex)
-        case Some(Success(_))  =>
-          // store completed... it's unlikely that it updated state and completed in the time between state.get
-          // and checking the future, so we can be optimistic here
-          val slice = persistenceExt.sliceForPersistenceId(pid)
-          loadFromDao(slice, pid, oldState)
-
-        case None =>
-          // store is in progress, so when it completes, the state will have probably changed
-          ps.flatMap(_ => load(pid)) // async retry
+      if (ps.isCompleted) {
+        // store completed; unlikely that it updated state and completed between state.get and checking the future
+        val slice = persistenceExt.sliceForPersistenceId(pid)
+        loadFromDao(slice, pid, oldState)
+      } else {
+        // store is in progress, so when it completes, the state will have probably changed
+        ps.flatMap(_ => load(pid)) // async retry
       }
     }
   }
@@ -414,48 +410,36 @@ private[projection] class DynamoDBOffsetStore(
       case None =>
         // no sequence number found, no update, but we can try to move forward
         val latestState = state.get()
-        if (latestState eq oldState) Future.successful(oldState)
-        else if (latestState.saveCounter == oldState.saveCounter) {
-          // no saves in the meantime + no updates, move forward to latestState
-          Future.successful(latestState)
-        } else if (latestState.saveCounter == oldState.saveCounter + 1) {
-          // exactly one save: if the save was for this pid, the latest pid is in latestState
+        val delta = latestState.saveCounter - oldState.saveCounter
+        if ((latestState eq oldState) || delta == 0L || delta == 1L) {
+          // 0 or 1 saves in the meantime without self-eviction:
+          // if the single save was for this pid, the latest record is in latestState
           Future.successful(latestState)
         } else {
-          // multiple saves, could have saved and then evicted, CAS retry from the top
+          // multiple saves or self-eviction could have saved and evicted this pid, retry from the top
           load(pid)
         }
 
       case Some(record) =>
         logger.trace("{} loaded pid [{}], seqNr [{}]", logPrefix, pid, record.seqNr)
-        val newState = oldState.add(Vector(record), settings.acceptSequenceNumberResetAfter)
 
-        if (state.compareAndSet(oldState, newState)) Future.successful(newState)
-        else {
-          // Intervening update(s)
-          val updatedState = state.get()
-          if (updatedState.saveCounter == oldState.saveCounter) {
-            // none of the updates was a save
-            val newerState = updatedState.add(Vector(record), settings.acceptSequenceNumberResetAfter)
-            if (state.compareAndSet(updatedState, newerState)) Future.successful(newerState)
+        @tailrec
+        def casAdd(base: State): Future[State] = {
+          val delta = base.saveCounter - oldState.saveCounter
+          if (delta == 0L || delta == 1L) {
+            if (base.contains(pid)) Future.successful(base)
             else {
-              load(pid) // CAS retry, concurrent update
-            }
-          } else if (updatedState.saveCounter == oldState.saveCounter + 1) {
-            // exactly one save
-            if (updatedState.contains(pid)) Future.successful(updatedState)
-            else {
-              val newerState = updatedState.add(Vector(record), settings.acceptSequenceNumberResetAfter)
-              if (state.compareAndSet(updatedState, newerState)) Future.successful(newerState)
-              else {
-                load(pid) // CAS retry concurrent update
-              }
+              val newerState = base.add(Vector(record), settings.acceptSequenceNumberResetAfter)
+              if (state.compareAndSet(base, newerState)) Future.successful(newerState)
+              else casAdd(state.get())
             }
           } else {
-            // Multiple saves (which can evict), so retry from the top
-            load(pid) // CAS retry, concurrent update
+            // multiple saves or self-eviction could have updated and evicted this pid, retry from the top
+            load(pid)
           }
         }
+
+        casAdd(oldState)
     }
   }
 
@@ -467,16 +451,13 @@ private[projection] class DynamoDBOffsetStore(
     if (pidsToLoad.isEmpty) Future.successful(oldState)
     else {
       val ps = pendingStore.get()
-      ps.value match {
-        case Some(Failure(ex)) => Future.failed(ex)
-        case Some(Success(_))  => rawLoad(pids)
-        case None              => ps.flatMap { _ => load(pids) }
-      }
+      if (ps.isCompleted) rawLoad(pids, retryViaPendingStore = true)
+      else ps.flatMap(_ => load(pids))
     }
   }
 
-  // Callable from within storeTimestampOffsets, does not check for current store completion
-  private def rawLoad(pids: Set[Pid]): Future[State] = {
+  // Callable from within storeTimestampOffsets (retryViaPendingStore = false) or load(pids) (retryViaPendingStore = true)
+  private def rawLoad(pids: Set[Pid], retryViaPendingStore: Boolean): Future[State] = {
     checkStopped()
     val oldState = state.get()
     val pidsToLoad = pids.filterNot(oldState.contains)
@@ -488,17 +469,40 @@ private[projection] class DynamoDBOffsetStore(
         dao.loadSequenceNumber(slice, pid)
       }
       Future.sequence(loadedRecords).flatMap { records =>
+        val found = records.flatten
         if (logger.isTraceEnabled) {
-          records.flatten.foreach { record =>
+          found.foreach { record =>
             logger.trace("{} loaded pid [{}], seqNr [{}]", logPrefix, record.pid, record.seqNr)
           }
         }
 
-        val newState = oldState.add(records.flatten, settings.acceptSequenceNumberResetAfter)
-        if (state.compareAndSet(oldState, newState))
-          Future.successful(newState)
-        else
-          rawLoad(pids) // CAS retry, concurrent update
+        if (found.isEmpty) {
+          val latestState = state.get()
+          val delta = latestState.saveCounter - oldState.saveCounter
+          if ((latestState eq oldState) || delta == 0L || delta == 1L) Future.successful(latestState)
+          else if (retryViaPendingStore) load(pids)
+          else rawLoad(pids, retryViaPendingStore = false)
+        } else {
+          @tailrec
+          def casMerge(base: State): Future[State] = {
+            val delta = base.saveCounter - oldState.saveCounter
+            if (delta == 0L || delta == 1L) {
+              val toAdd = found.filterNot(r => base.contains(r.pid))
+              if (toAdd.isEmpty) Future.successful(base)
+              else {
+                val newerState = base.add(toAdd, settings.acceptSequenceNumberResetAfter)
+                if (state.compareAndSet(base, newerState)) Future.successful(newerState)
+                else casMerge(state.get())
+              }
+            } else if (retryViaPendingStore) {
+              load(pids)
+            } else {
+              rawLoad(pids, retryViaPendingStore = false)
+            }
+          }
+
+          casMerge(oldState)
+        }
       }
     }
   }
@@ -507,18 +511,17 @@ private[projection] class DynamoDBOffsetStore(
     saveOffsets(Vector(offset))
 
   def saveOffsets(offsets: IndexedSeq[OffsetPidSeqNr]): Future[Done] =
-    storeOffsets(offsets, dao.storeSequenceNumbers, canBeConcurrent = true)
+    storeOffsets(offsets, dao.storeSequenceNumbers)
 
   def transactSaveOffset(writeItems: Iterable[TransactWriteItem], offset: OffsetPidSeqNr): Future[Done] =
     transactSaveOffsets(writeItems, Vector(offset))
 
   def transactSaveOffsets(writeItems: Iterable[TransactWriteItem], offsets: IndexedSeq[OffsetPidSeqNr]): Future[Done] =
-    storeOffsets(offsets, dao.transactStoreSequenceNumbers(writeItems), canBeConcurrent = false)
+    storeOffsets(offsets, dao.transactStoreSequenceNumbers(writeItems))
 
   private def storeOffsets(
       offsets: IndexedSeq[OffsetPidSeqNr],
-      storeSequenceNumbers: IndexedSeq[Record] => Future[Done],
-      canBeConcurrent: Boolean): Future[Done] = {
+      storeSequenceNumbers: IndexedSeq[Record] => Future[Done]): Future[Done] = {
     checkStopped()
 
     if (offsets.isEmpty) FutureDone
@@ -537,23 +540,19 @@ private[projection] class DynamoDBOffsetStore(
             s"$logPrefix Mix of TimestampOffset and other offset type in same transaction is not supported.")
       }
 
-      val currentStore = pendingStore.get()
       val promise = Promise[Done]()
+      val previousStore = pendingStore.getAndSet(promise.future)
 
-      val ret = currentStore.flatMap { _ =>
+      val ret = previousStore.flatMap { _ =>
         checkStopped()
-        if (pendingStore.compareAndExchange(currentStore, promise.future) eq currentStore) {
-          storeTimestampOffsets(records, storeSequenceNumbers, canBeConcurrent)
-        } else {
-          Future.failed(new IllegalStateException(s"$logPrefix Concurrent storing of offsets detected"))
-        }
+        storeTimestampOffsets(records, storeSequenceNumbers)
       }(ExecutionContext.parasitic)
 
       ret
         .recoverWith {
-          // unfortunately, there's no andThen-equivalent for failed futures
+          // unfortunately, there is no andThen-equivalent for failed futures
           case _ =>
-            // byPid/bySlice state may or may not be consistent with what's actually been written to DDB
+            // byPid/bySlice state may or may not be consistent with what has actually been written to DDB
             // (same for offsetBySlice, but no decisions are made based on offsetBySlice, so no need to invalidate)
             // therefore, we empty the byPid/bySlice state
             @tailrec
@@ -581,16 +580,15 @@ private[projection] class DynamoDBOffsetStore(
 
   private def storeTimestampOffsets(
       records: IndexedSeq[Record],
-      storeSequenceNumbers: IndexedSeq[Record] => Future[Done],
-      canBeConcurrent: Boolean): Future[Done] = {
+      storeSequenceNumbers: IndexedSeq[Record] => Future[Done]): Future[Done] = {
     checkStopped()
-    rawLoad(records.iterator.map(_.pid).toSet).flatMap { oldState =>
+    rawLoad(records.iterator.map(_.pid).toSet, retryViaPendingStore = false).flatMap { oldState =>
       val filteredRecords =
         if (records.size <= 1)
           records.filterNot(record => oldState.isDuplicate(record, settings.acceptSequenceNumberResetAfter))
         else {
           // Can assume (given other projection guarantees) that records for the same pid
-          // have montonically increasing sequence numbers
+          // have monotonically increasing sequence numbers
           records
             .groupBy(_.pid)
             .valuesIterator
@@ -610,22 +608,6 @@ private[projection] class DynamoDBOffsetStore(
         val slices =
           if (filteredRecords.size == 1) Set(filteredRecords.head.slice)
           else filteredRecords.iterator.map(_.slice).toSet
-
-        val currentInflight = getInflight()
-        val evictedNewState = slices
-          .foldLeft(newState) {
-            case (s, slice) =>
-              s.evict(
-                slice,
-                settings.timeWindow,
-                // Only persistence IDs that aren't inflight are evictable,
-                // if only so that those persistence IDs can be removed from
-                // inflight... in the absence of further records from that
-                // persistence ID, the next store will evict (further records
-                // would make that persistence ID recent enough to not be evicted)
-                record => !currentInflight.contains(record.pid))
-          }
-          .copy(saveCounter = oldState.saveCounter + 1)
 
         // FIXME we probably don't have to store the latest offset per slice all the time, but can
         //       accumulate some changes and flush on size/time.
@@ -659,7 +641,7 @@ private[projection] class DynamoDBOffsetStore(
                 exc.toString)
             }
 
-          storeOffsetsResult.flatMap { _ =>
+          storeOffsetsResult.map { _ =>
             if (logger.isTraceEnabled) {
               logger.trace(
                 "{} Stored offsets, timestamps per slice [{}], seqNr per pid [{}]",
@@ -669,18 +651,41 @@ private[projection] class DynamoDBOffsetStore(
                   .mkString(", "),
                 filteredRecords.iterator.map(record => s"${record.pid} -> ${record.seqNr}").mkString(", "))
             }
-            if (state.compareAndSet(oldState, evictedNewState)) {
-              cleanupInflight(evictedNewState)
-              FutureDone
-            } else { // concurrent update
-              if (canBeConcurrent) {
-                logger.info("{} re-attempting save of timestamp offsets due to concurrent update.", logPrefix)
-                storeTimestampOffsets(records, storeSequenceNumbers, canBeConcurrent) // CAS retry
-              } else
-                throw new IllegalStateException(
-                  s"$logPrefix Unexpected concurrent modification of state in save offsets.")
+
+            def addRecordsAndEvict(old: State): State = {
+              val added = old.add(filteredRecords, settings.acceptSequenceNumberResetAfter)
+              val currentInflight = getInflight()
+              val evicted = slices.foldLeft(added) {
+                case (s, slice) =>
+                  s.evict(
+                    slice,
+                    settings.timeWindow,
+                    // Only persistence IDs that are not inflight are evictable,
+                    // if only so that those persistence IDs can be removed from
+                    // inflight... in the absence of further records from that
+                    // persistence ID, the next store will evict (further records
+                    // would make that persistence ID recent enough to not be evicted)
+                    record => !currentInflight.contains(record.pid))
+              }
+              // If eviction removed a pid from this batch, advance saveCounter by 2 so any concurrent
+              // loadFromDao that read an older record before this save reloads instead of merging stale state.
+              val counterIncrement =
+                if (filteredRecords.exists(r => !evicted.contains(r.pid))) 2L
+                else 1L
+              evicted.copy(saveCounter = old.saveCounter + counterIncrement)
             }
-          }
+
+            @tailrec
+            def casUpdate(old: State): State = {
+              val evictedNewState = addRecordsAndEvict(old)
+              if (state.compareAndSet(old, evictedNewState)) evictedNewState
+              else casUpdate(state.get())
+            }
+
+            val evictedNewState = casUpdate(oldState)
+            cleanupInflight(evictedNewState)
+            Done
+          }(ExecutionContext.parasitic)
         }
       }
     }
@@ -795,101 +800,97 @@ private[projection] class DynamoDBOffsetStore(
       else Future.successful(state.get())
 
     currentStateFut.flatMap { currentState =>
-      try {
-        val duplicate = currentState.isDuplicate(recordWithOffset.record, settings.acceptSequenceNumberResetAfter)
+      val duplicate = currentState.isDuplicate(recordWithOffset.record, settings.acceptSequenceNumberResetAfter)
 
-        if (duplicate) {
-          logger.trace("{} Filtering out duplicate sequence number [{}] for pid [{}]", logPrefix, seqNr, pid)
-          FutureDuplicate
-        } else if (recordWithOffset.strictSeqNr) {
-          // strictSeqNr == true is for event sourced
-          val prevSeqNr = currentInflight.getOrElse(pid, currentState.byPid.get(pid).map(_.seqNr).getOrElse(0L))
+      if (duplicate) {
+        logger.trace("{} Filtering out duplicate sequence number [{}] for pid [{}]", logPrefix, seqNr, pid)
+        FutureDuplicate
+      } else if (recordWithOffset.strictSeqNr) {
+        // strictSeqNr == true is for event sourced
+        val prevSeqNr = currentInflight.getOrElse(pid, currentState.byPid.get(pid).map(_.seqNr).getOrElse(0L))
 
-          def logUnexpected(): Unit = {
-            if (recordWithOffset.fromPubSub)
-              logger.debug(
-                "{} Rejecting pub-sub envelope, unexpected sequence number [{}] for pid [{}], previous sequence number [{}]. Offset: {}",
-                logPrefix,
-                seqNr,
-                pid,
-                prevSeqNr,
-                recordWithOffset.offset)
-            else if (!recordWithOffset.fromBacktracking)
-              logger.debug(
-                "{} Rejecting unexpected sequence number [{}] for pid [{}], previous sequence number [{}]. Offset: {}",
-                logPrefix,
-                seqNr,
-                pid,
-                prevSeqNr,
-                recordWithOffset.offset)
-            else
-              logger.warn(
-                "{} Rejecting unexpected sequence number [{}] for pid [{}], previous sequence number [{}]. Offset: {}",
-                logPrefix,
-                seqNr,
-                pid,
-                prevSeqNr,
-                recordWithOffset.offset)
-          }
-
-          if (prevSeqNr > 0) {
-            // expecting seqNr to be +1 of previously known
-            val ok = seqNr == prevSeqNr + 1
-            // detect reset of sequence number (for example, if events were deleted and then pid was recreated)
-            val seqNrReset = (seqNr == 1) && currentState.byPid.get(pid).exists { existingRecord =>
-                settings.acceptSequenceNumberResetAfter.exists { acceptAfter =>
-                  Validation.acceptReset(recordWithOffset.record, existingRecord, acceptAfter)
-                }
-              }
-            if (ok || seqNrReset) {
-              FutureAccepted
-            } else if (seqNr <= currentInflight.getOrElse(pid, 0L)) {
-              // currentInFlight contains those that have been processed or about to be processed in Flow,
-              // but offset not saved yet => ok to handle as duplicate
-              logger.trace(
-                "{} Filtering out duplicate in-flight sequence number [{}] for pid [{}]",
-                logPrefix,
-                seqNr,
-                pid)
-              FutureDuplicate
-            } else if (!recordWithOffset.fromBacktracking) {
-              logUnexpected()
-              // Rejected will trigger replay of missed events, if replay-on-rejected-sequence-numbers is enabled
-              // and SourceProvider supports it.
-              FutureRejectedSeqNr
-            } else {
-              logUnexpected()
-              // Rejected will trigger replay of missed events, if replay-on-rejected-sequence-numbers is enabled
-              // and SourceProvider supports it.
-              // Otherwise this will result in projection restart (with normal configuration).
-              FutureRejectedBacktrackingSeqNr
-            }
-          } else if (seqNr == 1) {
-            // always accept first event if no other event for that pid has been seen
-            FutureAccepted
-          } else {
-            validateEventTimestamp(recordWithOffset)
-          }
-        } else {
-          // strictSeqNr == false is for durable state, AllowSeqNrGapsMetadata, snapshots, or heartbeats
-          // where each revision might not be visible
-          val prevSeqNr = currentInflight.getOrElse(pid, currentState.byPid.get(pid).map(_.seqNr).getOrElse(0L))
-          val ok = seqNr > prevSeqNr
-
-          if (ok) {
-            FutureAccepted
-          } else {
-            logger.trace(
-              "{} Filtering out duplicate sequence number [{}] for pid [{}], previous sequence number [{}]",
+        def logUnexpected(): Unit = {
+          if (recordWithOffset.fromPubSub)
+            logger.debug(
+              "{} Rejecting pub-sub envelope, unexpected sequence number [{}] for pid [{}], previous sequence number [{}]. Offset: {}",
               logPrefix,
               seqNr,
               pid,
-              prevSeqNr)
-            FutureDuplicate
-          }
+              prevSeqNr,
+              recordWithOffset.offset)
+          else if (!recordWithOffset.fromBacktracking)
+            logger.debug(
+              "{} Rejecting unexpected sequence number [{}] for pid [{}], previous sequence number [{}]. Offset: {}",
+              logPrefix,
+              seqNr,
+              pid,
+              prevSeqNr,
+              recordWithOffset.offset)
+          else
+            logger.warn(
+              "{} Rejecting unexpected sequence number [{}] for pid [{}], previous sequence number [{}]. Offset: {}",
+              logPrefix,
+              seqNr,
+              pid,
+              prevSeqNr,
+              recordWithOffset.offset)
         }
-      } catch {
-        case NonFatal(ex) => Future.failed(ex)
+
+        if (prevSeqNr > 0) {
+          // expecting seqNr to be +1 of previously known
+          val ok = seqNr == prevSeqNr + 1
+          // detect reset of sequence number (for example, if events were deleted and then pid was recreated)
+          val seqNrReset = (seqNr == 1) && currentState.byPid.get(pid).exists { existingRecord =>
+              settings.acceptSequenceNumberResetAfter.exists { acceptAfter =>
+                Validation.acceptReset(recordWithOffset.record, existingRecord, acceptAfter)
+              }
+            }
+          if (ok || seqNrReset) {
+            FutureAccepted
+          } else if (seqNr <= currentInflight.getOrElse(pid, 0L)) {
+            // currentInFlight contains those that have been processed or about to be processed in Flow,
+            // but offset not saved yet => ok to handle as duplicate
+            logger.trace(
+              "{} Filtering out duplicate in-flight sequence number [{}] for pid [{}]",
+              logPrefix,
+              seqNr,
+              pid)
+            FutureDuplicate
+          } else if (!recordWithOffset.fromBacktracking) {
+            logUnexpected()
+            // Rejected will trigger replay of missed events, if replay-on-rejected-sequence-numbers is enabled
+            // and SourceProvider supports it.
+            FutureRejectedSeqNr
+          } else {
+            logUnexpected()
+            // Rejected will trigger replay of missed events, if replay-on-rejected-sequence-numbers is enabled
+            // and SourceProvider supports it.
+            // Otherwise this will result in projection restart (with normal configuration).
+            FutureRejectedBacktrackingSeqNr
+          }
+        } else if (seqNr == 1) {
+          // always accept first event if no other event for that pid has been seen
+          FutureAccepted
+        } else {
+          validateEventTimestamp(recordWithOffset)
+        }
+      } else {
+        // strictSeqNr == false is for durable state, AllowSeqNrGapsMetadata, snapshots, or heartbeats
+        // where each revision might not be visible
+        val prevSeqNr = currentInflight.getOrElse(pid, currentState.byPid.get(pid).map(_.seqNr).getOrElse(0L))
+        val ok = seqNr > prevSeqNr
+
+        if (ok) {
+          FutureAccepted
+        } else {
+          logger.trace(
+            "{} Filtering out duplicate sequence number [{}] for pid [{}], previous sequence number [{}]",
+            logPrefix,
+            seqNr,
+            pid,
+            prevSeqNr)
+          FutureDuplicate
+        }
       }
     }(ExecutionContext.parasitic)
   }
